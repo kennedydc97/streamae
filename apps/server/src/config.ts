@@ -1,10 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import type { IceServer } from "@streamae/shared/protocol";
-
-const here = path.dirname(fileURLToPath(import.meta.url));
 
 function env(name: string, fallback = ""): string {
   return process.env[name]?.trim() || fallback;
@@ -14,9 +11,22 @@ export const PORT = Number(env("PORT", "8787"));
 export const PUBLIC_URL = env("PUBLIC_URL").replace(/\/$/, "");
 export const SSL_CERT = env("SSL_CERT");
 export const SSL_KEY = env("SSL_KEY");
-export const VIEWER_DIST = env("VIEWER_DIST") || path.resolve(here, "../../viewer/dist");
-export const VIEWER_BUILT = fs.existsSync(path.join(VIEWER_DIST, "index.html"));
-export const VIEWER_PORT = Number(env("VIEWER_PORT", VIEWER_BUILT ? String(PORT) : "5173"));
+
+export function viewerDist(): string {
+  const fromEnv = env("VIEWER_DIST");
+  if (fromEnv) return fromEnv;
+  const nearby = path.resolve(process.cwd(), "../viewer/dist");
+  if (fs.existsSync(path.join(nearby, "index.html"))) return nearby;
+  return path.resolve(process.cwd(), "apps/viewer/dist");
+}
+
+export function viewerBuilt(): boolean {
+  return fs.existsSync(path.join(viewerDist(), "index.html"));
+}
+
+export function viewerPort(): number {
+  return Number(env("VIEWER_PORT", viewerBuilt() ? String(PORT) : "5173"));
+}
 
 export function iceServers(): IceServer[] {
   const stun = env(

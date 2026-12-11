@@ -121,6 +121,19 @@ public static class ProcessLoopback
         }
     }
 
+    private static readonly Guid IeeeFloatSubFormat = new Guid("00000003-0000-0010-8000-00aa00389b71");
+
+    private struct PcmFormat
+    {
+        public int Rate;
+        public int Channels;
+        public int BlockAlign;
+        public string Encoding;
+        public IntPtr Pointer;
+        public bool CoTask;
+        public bool Native;
+    }
+
     private static WaveFormatEx StereoPcm16()
     {
         return new WaveFormatEx
@@ -137,34 +150,31 @@ public static class ProcessLoopback
 
     private static void Capture(IAudioClient client)
     {
-        var format = StereoPcm16();
-        var formatPtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(WaveFormatEx)));
-        Marshal.StructureToPtr(format, formatPtr, false);
-
-        var streamFlags = AudclntStreamflagsLoopback
-            | AudclntStreamflagsEventCallback
-            | AudclntStreamflagsAutoConvertPcm
-            | AudclntStreamflagsSrcDefaultQuality;
-        var hr = client.Initialize(0, streamFlags, 0, 0, formatPtr, Guid.Empty);
-        if (hr != 0)
+        // Windows 11 process loopback is 32-bit float. Forcing s16 and then
+        // reading those bytes as integers is the sizzling/squeak.
+        var format = ChooseCaptureFormat(client);
+        int hr;
+        bool eventMode;
+        if (!TryInitialize(client, format, out hr, out eventMode))
         {
-            hr = client.Initialize(
-                0,
-                AudclntStreamflagsLoopback | AudclntStreamflagsAutoConvertPcm,
-                10000000,
-                0,
-                formatPtr,
-                Guid.Empty);
-            if (hr != 0) throw new COMException("IAudioClient.Initialize 0x" + hr.ToString("X8"), hr);
+            format = Pcm16Fallback();
+            if (!TryInitialize(client, format, out hr, out eventMode))
+            {
+                throw new COMException("IAudioClient.Initialize 0x" + hr.ToString("X8"), hr);
+            }
         }
 
-        var ready = CreateEvent(IntPtr.Zero, false, false, null);
-        if (ready != IntPtr.Zero)
+        var ready = IntPtr.Zero;
+        if (eventMode)
         {
-            client.SetEventHandle(ready);
+            ready = CreateEvent(IntPtr.Zero, false, false, null);
+            if (ready == IntPtr.Zero || client.SetEventHandle(ready) != 0)
+            {
+                ready = IntPtr.Zero;
+            }
         }
 
-        Console.Error.WriteLine("STREAMAE_AUDIO " + format.nSamplesPerSec + " " + format.nChannels + " s16");
+        Console.Error.WriteLine("STREAMAE_AUDIO " + format.Rate + " " + format.Channels + " " + format.Encoding);
         Console.Error.Flush();
 
         object captureUnknown;
@@ -180,7 +190,7 @@ public static class ProcessLoopback
         if (hr != 0) throw new COMException("IAudioClient.Start 0x" + hr.ToString("X8"), hr);
 
         var stdout = Console.OpenStandardOutput();
-        var block = Math.Max(1, (int)format.nBlockAlign);
+        var block = Math.Max(1, format.BlockAlign);
         var scratch = new byte[0];
         while (true)
         {
@@ -197,6 +207,128 @@ public static class ProcessLoopback
             stdout.Flush();
         }
     }
+
+    private static PcmFormat ChooseCaptureFormat(IAudioClient client)
+    {
+        IntPtr mix;
+        if (client.GetMixFormat(out mix) == 0 && mix != IntPtr.Zero)
+        {
+            PcmFormat described;
+            if (TryDescribeMix(mix, out described))
+            {
+                described.Pointer = mix;
+                described.CoTask = true;
+                described.Native = true;
+                return described;
+            }
+
+            CoTaskMemFree(mix);
+        }
+
+        return Pcm16Fallback();
+    }
+
+    private static bool TryDescribeMix(IntPtr mix, out PcmFormat format)
+    {
+        format = new PcmFormat();
+        var tag = (ushort)Marshal.ReadInt16(mix, 0);
+        var channels = Marshal.ReadInt16(mix, 2);
+        var rate = Marshal.ReadInt32(mix, 4);
+        var block = Marshal.ReadInt16(mix, 12);
+        var bits = Marshal.ReadInt16(mix, 14);
+        var cbSize = Marshal.ReadInt16(mix, 16);
+        if (channels <= 0 || rate < 8000 || block <= 0) return false;
+
+        var encoding = "";
+        if (tag == 3)
+        {
+            encoding = "f32";
+        }
+        else if (tag == 0xFFFE && cbSize >= 22)
+        {
+            var sub = ReadGuid(mix, 24);
+            if (sub == IeeeFloatSubFormat || bits >= 32) encoding = "f32";
+            else if (bits == 16) encoding = "s16";
+        }
+        else if (tag == 1 && bits == 16)
+        {
+            encoding = "s16";
+        }
+        else if (bits >= 32)
+        {
+            encoding = "f32";
+        }
+
+        if (encoding.Length == 0) return false;
+        var expected = channels * (encoding == "f32" ? 4 : 2);
+        if (block != expected) return false;
+
+        format.Rate = rate;
+        format.Channels = channels;
+        format.BlockAlign = block;
+        format.Encoding = encoding;
+        return true;
+    }
+
+    private static Guid ReadGuid(IntPtr pointer, int offset)
+    {
+        var bytes = new byte[16];
+        Marshal.Copy(IntPtr.Add(pointer, offset), bytes, 0, 16);
+        return new Guid(bytes);
+    }
+
+    private static PcmFormat Pcm16Fallback()
+    {
+        var wave = StereoPcm16();
+        var pointer = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(WaveFormatEx)));
+        Marshal.StructureToPtr(wave, pointer, false);
+        return new PcmFormat
+        {
+            Rate = 48000,
+            Channels = 2,
+            BlockAlign = 4,
+            Encoding = "s16",
+            Pointer = pointer,
+            CoTask = false,
+            Native = false,
+        };
+    }
+
+    private static bool TryInitialize(IAudioClient client, PcmFormat format, out int hr, out bool eventMode)
+    {
+        try
+        {
+            var flags = AudclntStreamflagsLoopback | AudclntStreamflagsEventCallback;
+            if (!format.Native)
+            {
+                flags |= AudclntStreamflagsAutoConvertPcm | AudclntStreamflagsSrcDefaultQuality;
+            }
+
+            hr = client.Initialize(0, flags, 0, 0, format.Pointer, Guid.Empty);
+            if (hr == 0)
+            {
+                eventMode = true;
+                return true;
+            }
+
+            var fallback = AudclntStreamflagsLoopback;
+            if (!format.Native) fallback |= AudclntStreamflagsAutoConvertPcm;
+            hr = client.Initialize(0, fallback, 10000000, 0, format.Pointer, Guid.Empty);
+            eventMode = false;
+            return hr == 0;
+        }
+        finally
+        {
+            if (format.Pointer != IntPtr.Zero)
+            {
+                if (format.CoTask) CoTaskMemFree(format.Pointer);
+                else Marshal.FreeHGlobal(format.Pointer);
+            }
+        }
+    }
+
+    [DllImport("ole32.dll")]
+    private static extern void CoTaskMemFree(IntPtr pointer);
 
     private static void DrainPackets(IAudioCaptureClient capture, Stream stdout, int block, ref byte[] scratch)
     {

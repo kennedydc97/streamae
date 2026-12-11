@@ -11,7 +11,8 @@
     "dev": "concurrently -n server,viewer -c cyan,magenta \"npm run dev -w @streamae/server\" \"npm run dev -w @streamae/viewer\"",
     "dev:public": "npm run build -w @streamae/viewer && npm run start:public -w @streamae/server",
     "dev:host": "npm run dev -w @streamae/host",
-    "share": "concurrently -n public,host -c cyan,magenta --kill-others-on-fail \"npm run dev:public\" \"npm run dev:host\"",
+    "share": "concurrently -n public,host -c cyan,magenta --kill-others --kill-others-on-fail \"npm run dev:public\" \"npm run dev:host\"",
+    "dist": "node scripts/dist.mjs",
     "build": "npm run build -w @streamae/viewer && npm run build -w @streamae/server && npm run build -w @streamae/host",
     "start": "npm run start -w @streamae/server",
     "typecheck": "npm run typecheck --workspaces --if-present"
@@ -20,6 +21,7 @@
     "node": ">=20"
   },
   "devDependencies": {
-    "concurrently": "^9.2.1"
+    "concurrently": "^9.2.1",
+    "esbuild": "^0.25.9"
   }
 }

@@ -175,6 +175,24 @@ export class RoomManager {
     this.peers.delete(ws);
   }
 
+  shutdown(reason = "O servidor foi encerrado."): void {
+    for (const room of [...this.rooms.values()]) {
+      this.closeRoom(room, reason);
+    }
+    for (const peer of [...this.peers.values()]) {
+      try {
+        peer.ws.close();
+      } catch {
+        try {
+          peer.ws.terminate();
+        } catch {
+          // already gone
+        }
+      }
+      this.peers.delete(peer.ws);
+    }
+  }
+
   private closeRoom(room: Room, reason: string): void {
     for (const viewer of room.viewers.values()) {
       this.send(viewer, { type: "room-closed", reason });

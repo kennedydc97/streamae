@@ -1,4 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { killProcessTree } from "./process-tree.ts";
 
 const TUNNEL_URL = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i;
 
@@ -6,6 +9,21 @@ let child: ChildProcess | null = null;
 
 export function tunnelEnabled(): boolean {
   return process.env.TUNNEL === "1" || process.argv.includes("--tunnel");
+}
+
+function resourcesPath(): string {
+  return (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath || "";
+}
+
+function resolveCloudflared(): string | undefined {
+  const fromEnv = process.env.CLOUDFLARED_BIN?.trim();
+  if (fromEnv && fs.existsSync(fromEnv)) return fromEnv;
+  const resources = resourcesPath();
+  if (resources) {
+    const bundled = path.join(resources, "cloudflared.exe");
+    if (fs.existsSync(bundled)) return bundled;
+  }
+  return undefined;
 }
 
 export function startCloudflareTunnel(port: number): Promise<string> {
@@ -22,11 +40,17 @@ export function startCloudflareTunnel(port: number): Promise<string> {
     };
 
     console.log("Iniciando túnel HTTPS (Cloudflare)...");
-    child = spawn(
-      "npx",
-      ["--yes", "cloudflared", "tunnel", "--no-autoupdate", "--url", `http://127.0.0.1:${port}`],
-      { shell: true, stdio: ["ignore", "pipe", "pipe"] },
-    );
+    const bin = resolveCloudflared();
+    child = bin
+      ? spawn(bin, ["tunnel", "--no-autoupdate", "--url", `http://127.0.0.1:${port}`], {
+          windowsHide: true,
+          stdio: ["ignore", "pipe", "pipe"],
+        })
+      : spawn(
+          "npx",
+          ["--yes", "cloudflared", "tunnel", "--no-autoupdate", "--url", `http://127.0.0.1:${port}`],
+          { shell: true, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
+        );
 
     const onData = (buf: Buffer) => {
       const text = buf.toString();
@@ -53,6 +77,7 @@ export function startCloudflareTunnel(port: number): Promise<string> {
 
 export function stopCloudflareTunnel(): void {
   if (!child) return;
-  child.kill();
+  const current = child;
   child = null;
+  killProcessTree(current);
 }

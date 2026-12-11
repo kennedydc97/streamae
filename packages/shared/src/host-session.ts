@@ -4,9 +4,11 @@ import {
   applyScreenShareParams,
   closePeerConnection,
   createPeerConnection,
-  disableAudioDtx,
+  dropHardwareScreenCodecs,
   replaceTrackOfKind,
   stopStream,
+  tuneAudioSender,
+  tuneOpusSdp,
   tuneVideoSender,
 } from "./webrtc.ts";
 
@@ -212,6 +214,7 @@ export class HostSession {
       if (result === "added") needsOffer = true;
     }
     await tuneVideoSender(pc);
+    await tuneAudioSender(pc);
     if (needsOffer) {
       await this.sendOffer(peerId, pc);
     }
@@ -229,9 +232,10 @@ export class HostSession {
 
   private async sendOffer(peerId: string, pc: RTCPeerConnection, iceRestart = false): Promise<void> {
     const offer = await pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
-    if (offer.sdp) offer.sdp = disableAudioDtx(offer.sdp);
+    if (offer.sdp) offer.sdp = dropHardwareScreenCodecs(tuneOpusSdp(offer.sdp));
     await pc.setLocalDescription(offer);
     await tuneVideoSender(pc);
+    await tuneAudioSender(pc);
     this.signaling.send({
       type: "signal",
       to: peerId,

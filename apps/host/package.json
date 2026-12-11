@@ -3,18 +3,69 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "author": "Streamae",
+  "description": "Compartilhamento de tela desktop com espectadores no navegador via WebRTC",
   "main": "electron/main.cjs",
   "scripts": {
     "dev": "node scripts/dev.mjs",
     "build": "vite build",
+    "pack": "electron-builder --win portable --publish never",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@streamae/shared": "*"
   },
   "devDependencies": {
-    "electron": "^37.3.1",
+    "electron": "37.10.3",
+    "electron-builder": "^26.0.12",
     "typescript": "^5.9.2",
     "vite": "^7.1.3"
+  },
+  "build": {
+    "appId": "dev.streamae.host",
+    "productName": "Streamae",
+    "artifactName": "Streamae.${ext}",
+    "electronVersion": "37.10.3",
+    "asar": true,
+    "npmRebuild": false,
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "electron/**/*",
+      "dist/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../viewer/dist",
+        "to": "viewer"
+      },
+      {
+        "from": "../server/dist/server.cjs",
+        "to": "server.cjs"
+      },
+      {
+        "from": "../../vendor/cloudflared.exe",
+        "to": "cloudflared.exe"
+      },
+      {
+        "from": "electron/loopback-capture.cs",
+        "to": "loopback-capture.cs"
+      },
+      {
+        "from": "electron/process-loopback.cs",
+        "to": "process-loopback.cs"
+      }
+    ],
+    "win": {
+      "signAndEditExecutable": false,
+      "target": [
+        "portable"
+      ]
+    },
+    "portable": {
+      "artifactName": "Streamae.exe"
+    }
   }
 }

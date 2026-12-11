@@ -84,6 +84,21 @@ function statusLabel(status: ViewerStatus, detail?: string): string {
   return detail || "Não foi possível conectar";
 }
 
+function clampVolume(value: number): number {
+  if (!Number.isFinite(value)) return 100;
+  return Math.min(200, Math.max(0, Math.round(value)));
+}
+
+function loadVolume(): number {
+  try {
+    const stored = localStorage.getItem("streamae.volume");
+    if (stored == null) return 100;
+    return clampVolume(Number(stored));
+  } catch {
+    return 100;
+  }
+}
+
 async function enterRoom(room: string): Promise<void> {
   document.title = `${room} · Streamae`;
   app.innerHTML = `
@@ -102,6 +117,11 @@ async function enterRoom(room: string): Promise<void> {
             <span>Conectando…</span>
           </div>
           <button class="ghost" id="unmute" type="button">Ativar áudio</button>
+          <label class="volume">
+            <span>Volume</span>
+            <input id="volume" type="range" min="0" max="200" step="1" value="100" />
+            <b id="volume-value">100%</b>
+          </label>
           <button class="ghost" id="fullscreen" type="button">Fullscreen</button>
         </div>
       </div>
@@ -113,12 +133,40 @@ async function enterRoom(room: string): Promise<void> {
   const empty = document.querySelector<HTMLElement>("#empty");
   const status = document.querySelector<HTMLElement>("#status");
   const unmute = document.querySelector<HTMLButtonElement>("#unmute");
+  const volumeInput = document.querySelector<HTMLInputElement>("#volume");
+  const volumeValue = document.querySelector<HTMLElement>("#volume-value");
   const fullscreen = document.querySelector<HTMLButtonElement>("#fullscreen");
-  if (!watch || !video || !status || !fullscreen || !unmute) return;
+  if (!watch || !video || !status || !fullscreen || !unmute || !volumeInput || !volumeValue) return;
+
+  const VOLUME_KEY = "streamae.volume";
+  let volume = loadVolume();
+  let audioGraph: { context: AudioContext; gain: GainNode } | null = null;
+
+  const applyVolume = () => {
+    const gain = volume / 100;
+    volumeInput.value = String(volume);
+    volumeValue.textContent = `${Math.round(volume)}%`;
+    if (audioGraph) {
+      video.volume = 1;
+      audioGraph.gain.gain.value = gain;
+    } else {
+      video.volume = Math.min(1, gain);
+    }
+  };
 
   const enableAudio = async () => {
     video.muted = false;
     video.volume = 1;
+    if (!audioGraph) {
+      const context = new AudioContext();
+      const source = context.createMediaElementSource(video);
+      const gain = context.createGain();
+      source.connect(gain);
+      gain.connect(context.destination);
+      audioGraph = { context, gain };
+    }
+    audioGraph.gain.gain.value = volume / 100;
+    if (audioGraph.context.state === "suspended") await audioGraph.context.resume();
     try {
       await video.play();
       unmute.hidden = true;
@@ -127,6 +175,8 @@ async function enterRoom(room: string): Promise<void> {
       showControls(true);
     }
   };
+
+  applyVolume();
 
   let hideTimer = 0;
   const showControls = (persist = false) => {
@@ -151,6 +201,18 @@ async function enterRoom(room: string): Promise<void> {
   });
   unmute.addEventListener("click", (event) => {
     event.stopPropagation();
+    void enableAudio();
+  });
+  volumeInput.addEventListener("pointerdown", (event) => event.stopPropagation());
+  volumeInput.addEventListener("click", (event) => event.stopPropagation());
+  volumeInput.addEventListener("input", () => {
+    volume = clampVolume(Number(volumeInput.value));
+    try {
+      localStorage.setItem(VOLUME_KEY, String(volume));
+    } catch {
+      // private mode
+    }
+    applyVolume();
     void enableAudio();
   });
   fullscreen.addEventListener("click", (event) => {

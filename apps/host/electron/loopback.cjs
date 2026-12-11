@@ -3,15 +3,22 @@ const fs = require("fs");
 const https = require("https");
 const os = require("os");
 const path = require("path");
+const { killProcessTree } = require("./process-tree.cjs");
 
 const CSC = "C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe";
 const CACHE = path.join(os.tmpdir(), "streamae-loopback");
 const NAUDIO_DLL = path.join(CACHE, "NAudio.dll");
 const EXE = path.join(CACHE, "streamae-loopback.exe");
-const SOURCES = [
-  path.join(__dirname, "loopback-capture.cs"),
-  path.join(__dirname, "process-loopback.cs"),
-];
+
+function resolveSources() {
+  const bundled = [
+    path.join(process.resourcesPath || "", "loopback-capture.cs"),
+    path.join(process.resourcesPath || "", "process-loopback.cs"),
+  ];
+  if (bundled.every((file) => fs.existsSync(file))) return bundled;
+  return [path.join(__dirname, "loopback-capture.cs"), path.join(__dirname, "process-loopback.cs")];
+}
+
 const NAUDIO_URL = "https://www.nuget.org/api/v2/package/NAudio/1.10.0";
 
 let child = null;
@@ -56,7 +63,7 @@ function run(command, args) {
 function helperStale() {
   if (!fs.existsSync(EXE) || !fs.existsSync(NAUDIO_DLL)) return true;
   const exeTime = fs.statSync(EXE).mtimeMs;
-  return SOURCES.some((file) => fs.statSync(file).mtimeMs > exeTime);
+  return resolveSources().some((file) => fs.existsSync(file) && fs.statSync(file).mtimeMs > exeTime);
 }
 
 async function ensureHelper() {
@@ -84,7 +91,12 @@ async function ensureHelper() {
     fs.copyFileSync(candidate, NAUDIO_DLL);
   }
 
-  await run(CSC, ["/nologo", "/optimize+", "/t:exe", `/out:${EXE}`, `/r:${NAUDIO_DLL}`, ...SOURCES]);
+  const sources = resolveSources().map((file) => {
+    const target = path.join(CACHE, path.basename(file));
+    fs.copyFileSync(file, target);
+    return target;
+  });
+  await run(CSC, ["/nologo", "/optimize+", "/t:exe", `/out:${EXE}`, `/r:${NAUDIO_DLL}`, ...sources]);
 }
 
 function parseMeta(line) {
@@ -150,13 +162,14 @@ async function startLoopback(sender, options = {}) {
     const queued = [];
 
     const sendPcm = (chunk) => {
-      if (sender.isDestroyed()) return;
-      const width = meta && meta.format === "s16" ? 2 : 4;
+      if (sender.isDestroyed() || !meta) return;
+      const sampleWidth = meta.format === "s16" ? 2 : 4;
+      const frame = sampleWidth * Math.max(1, meta.channels || 1);
       const buf = leftover.length ? Buffer.concat([leftover, chunk]) : chunk;
-      const keep = buf.length % width;
+      const keep = buf.length % frame;
       leftover = keep ? Buffer.from(buf.subarray(buf.length - keep)) : Buffer.alloc(0);
       const aligned = keep ? buf.subarray(0, buf.length - keep) : buf;
-      if (aligned.length) sender.send("loopback:pcm", aligned);
+      if (aligned.length) sender.send("loopback:pcm", Buffer.from(aligned));
     };
 
     const finish = (error, nextMeta) => {
@@ -203,8 +216,9 @@ async function startLoopback(sender, options = {}) {
 
 function stopLoopback() {
   if (!child) return;
-  child.kill();
+  const current = child;
   child = null;
+  killProcessTree(current);
 }
 
 module.exports = { startLoopback, stopLoopback, listSessions };

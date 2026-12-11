@@ -28,6 +28,7 @@ type LoopbackOptions = {
 
 declare global {
   interface Window {
+    __streamaeHangUp?: () => Promise<void>;
     streamae?: {
       listSources: () => Promise<CaptureSource[]>;
       selectSource?: (id: string) => Promise<boolean>;
@@ -62,6 +63,7 @@ let publicBaseUrl = "";
 let audioSessions: AudioSession[] = [];
 let audioChoice: AudioChoice = { mode: "all" };
 let audioChoiceTouched = false;
+let audioListError = "";
 
 function defaultSignaling(): string {
   return localStorage.getItem("streamae.signaling") || "ws://127.0.0.1:8787/ws";
@@ -183,7 +185,9 @@ function render(): void {
           <select id="audio-source">${audioOptions()}</select>
         </label>
         <p class="muted audio-hint">
-          Se o amigo ouvir a própria voz no Discord, escolha “todo o sistema, sem Discord” ou só o jogo.
+          ${audioListError
+            ? escapeHtml(audioListError)
+            : "Se o amigo ouvir a própria voz no Discord, escolha “todo o sistema, sem Discord” ou só o jogo."}
         </p>
       </section>
     </main>
@@ -209,8 +213,37 @@ function render(): void {
   }
 }
 
+const MULTI_PROCESS_EXES = new Set([
+  "discord",
+  "chrome",
+  "msedge",
+  "firefox",
+  "slack",
+  "teams",
+  "spotify",
+]);
+
+function sessionKey(session: AudioSession): string {
+  const exe = session.exe.trim().toLowerCase();
+  if (exe && (MULTI_PROCESS_EXES.has(exe) || isCommsSession(session))) return `exe:${exe}`;
+  return `pid:${session.pid}`;
+}
+
+function listedSessions(): AudioSession[] {
+  const seen = new Set<string>();
+  const unique: AudioSession[] = [];
+  for (const session of audioSessions) {
+    const key = sessionKey(session);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(session);
+  }
+  return unique;
+}
+
 function sessionByPid(pid?: number): AudioSession | undefined {
-  return audioSessions.find((item) => item.pid === pid);
+  if (!pid) return undefined;
+  return listedSessions().find((item) => item.pid === pid);
 }
 
 function isCommsSession(session: AudioSession): boolean {
@@ -223,8 +256,19 @@ function isDiscordSession(session: AudioSession): boolean {
 }
 
 function defaultAudioChoice(): AudioChoice {
-  const discord = audioSessions.find(isDiscordSession);
+  const discord = listedSessions().find(isDiscordSession);
   return discord ? { mode: "except", pid: discord.pid } : { mode: "all" };
+}
+
+function resolveAudioChoice(choice: AudioChoice): AudioChoice {
+  if (choice.mode === "all") return choice;
+  const sessions = listedSessions();
+  if (choice.pid && sessions.some((item) => item.pid === choice.pid)) return choice;
+  if (choice.mode === "except") {
+    const discord = sessions.find(isDiscordSession);
+    if (discord) return { mode: "except", pid: discord.pid };
+  }
+  return { mode: "all" };
 }
 
 function audioChoiceValue(choice: AudioChoice): string {
@@ -251,11 +295,12 @@ function audioOptions(): string {
   const option = (value: string, label: string) =>
     `<option value="${value}" ${value === current ? "selected" : ""}>${escapeHtml(label)}</option>`;
 
+  const sessions = listedSessions();
   const parts = [option("all", "Todo o sistema (mixer completo)")];
-  for (const session of audioSessions.filter(isCommsSession)) {
+  for (const session of sessions.filter(isCommsSession)) {
     parts.push(option(`except:${session.pid}`, `Todo o sistema, sem ${session.name}`));
   }
-  for (const session of audioSessions) {
+  for (const session of sessions) {
     parts.push(option(`app:${session.pid}`, `Somente ${session.name}`));
   }
   return parts.join("");
@@ -378,11 +423,14 @@ async function loadAudioSessions(): Promise<void> {
   if (!window.streamae?.listAudioSessions) return;
   try {
     audioSessions = await window.streamae.listAudioSessions();
-    if (!audioChoiceTouched) {
-      audioChoice = defaultAudioChoice();
-    }
-  } catch {
+    audioListError = "";
+    audioChoice = audioChoiceTouched ? resolveAudioChoice(audioChoice) : defaultAudioChoice();
+  } catch (err) {
     audioSessions = [];
+    audioListError =
+      err instanceof Error
+        ? err.message
+        : "Não foi possível listar os aplicativos do mixer de áudio.";
   }
 }
 
@@ -418,6 +466,8 @@ async function captureWasapiAudio(): Promise<MediaStreamTrack[]> {
   stopPcmListen?.();
   audioBridge.stop();
   await window.streamae.stopLoopback?.();
+  await loadAudioSessions();
+  audioChoice = resolveAudioChoice(audioChoice);
 
   const meta = await window.streamae.startLoopback({
     mode: audioChoice.mode,
@@ -456,6 +506,7 @@ async function shareSource(id: string): Promise<void> {
   selectedId = id;
 
   try {
+    await audioBridge.unlock();
     const { stream, audioError } = await captureWithSystemAudio(id);
     await session.setStream(stream);
     const hasAudio = stream.getAudioTracks().length > 0;
@@ -465,7 +516,10 @@ async function shareSource(id: string): Promise<void> {
       : audioError || "Vídeo no ar, mas o áudio do sistema não pôde ser capturado neste Windows.";
     render();
   } catch (err) {
-    error = err instanceof Error ? err.message : "Não foi possível capturar essa fonte.";
+    const message = err instanceof Error ? err.message : "";
+    error = /could not start video source|NotReadableError/i.test(message)
+      ? "O Windows bloqueou a captura dessa tela. Feche o Streamae se ele foi aberto como administrador e escolha a tela de novo."
+      : message || "Não foi possível capturar essa fonte.";
     render();
   }
 }
@@ -481,8 +535,16 @@ async function hangUp(): Promise<void> {
   selectedId = null;
   viewerCount = 0;
   busy = false;
-  render();
+  if (document.visibilityState !== "hidden") render();
 }
+
+window.__streamaeHangUp = hangUp;
+window.addEventListener("pagehide", () => {
+  void hangUp();
+});
+window.addEventListener("beforeunload", () => {
+  void hangUp();
+});
 
 render();
 void window.streamae?.hostToken?.().then((value) => {
