@@ -1,5 +1,7 @@
 import type { IceServer } from "./protocol.ts";
 
+export const VIDEO_MAX_BITRATE = 5_000_000;
+
 export function createPeerConnection(iceServers: IceServer[]): RTCPeerConnection {
   return new RTCPeerConnection({
     iceServers,
@@ -123,7 +125,7 @@ export async function tuneVideoSender(pc: RTCPeerConnection): Promise<void> {
   if (!params.encodings || params.encodings.length === 0) {
     params.encodings = [{}];
   }
-  params.encodings[0].maxBitrate = 5_000_000;
+  params.encodings[0].maxBitrate = VIDEO_MAX_BITRATE;
   params.encodings[0].maxFramerate = 30;
   try {
     await sender.setParameters(params);

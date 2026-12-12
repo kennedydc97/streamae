@@ -6,7 +6,9 @@ export { HostSession } from "./host-session.ts";
 export type { HostRoomInfo, HostSessionHandlers } from "./host-session.ts";
 export { ViewerSession } from "./viewer-session.ts";
 export type { ViewerSessionHandlers, ViewerStatus } from "./viewer-session.ts";
+export type { QualityLimit, ViewerSendStats } from "./stats.ts";
 export {
+  VIDEO_MAX_BITRATE,
   applyScreenShareParams,
   closePeerConnection,
   createPeerConnection,

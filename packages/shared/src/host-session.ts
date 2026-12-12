@@ -1,5 +1,6 @@
 import type { IceServer, JoinNetwork, ServerMessage, SignalData } from "./protocol.ts";
 import { SignalingClient } from "./signaling.ts";
+import { readSendStats, type SendSample, type ViewerSendStats } from "./stats.ts";
 import {
   applyScreenShareParams,
   closePeerConnection,
@@ -33,6 +34,7 @@ export class HostSession {
   private stream: MediaStream | null = null;
   private peers = new Map<string, RTCPeerConnection>();
   private pendingViewers = new Set<string>();
+  private sendSamples = new Map<string, SendSample>();
   private handlers: HostSessionHandlers = {};
   private closing = false;
   private cleaned = false;
@@ -96,6 +98,22 @@ export class HostSession {
     }
   }
 
+  /** Uma entrada por espectador que já recebe vídeo, na ordem em que entraram. */
+  async getStats(): Promise<ViewerSendStats[]> {
+    const result: ViewerSendStats[] = [];
+    for (const [peerId, pc] of [...this.peers]) {
+      try {
+        const read = await readSendStats(peerId, pc, this.sendSamples.get(peerId));
+        if (!read || !this.peers.has(peerId)) continue;
+        this.sendSamples.set(peerId, read.sample);
+        result.push(read.stats);
+      } catch {
+        // peer fechou durante a leitura
+      }
+    }
+    return result;
+  }
+
   async hangUp(): Promise<void> {
     this.closing = true;
     try {
@@ -115,6 +133,7 @@ export class HostSession {
       closePeerConnection(pc);
     }
     this.peers.clear();
+    this.sendSamples.clear();
     this.pendingViewers.clear();
     stopStream(this.stream);
     this.stream = null;
@@ -269,6 +288,7 @@ export class HostSession {
     const pc = this.peers.get(peerId);
     closePeerConnection(pc);
     this.peers.delete(peerId);
+    this.sendSamples.delete(peerId);
     this.pendingViewers.delete(peerId);
     this.handlers.onViewerCount?.(this.viewerCount);
   }

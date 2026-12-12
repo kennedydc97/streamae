@@ -140,40 +140,61 @@ async function enterRoom(room: string): Promise<void> {
 
   const VOLUME_KEY = "streamae.volume";
   let volume = loadVolume();
+
+  // O <video> fica sempre mudo e o som sai pelo Web Audio. No Chrome/Edge o
+  // áudio de um stream WebRTC não passa por createMediaElementSource (o nó
+  // recebe silêncio e o elemento toca direto, ignorando o ganho), então o
+  // volume é aplicado num MediaStreamAudioSourceNode do mesmo stream. O stream
+  // precisa continuar ligado ao <video>, senão esse nó também fica em silêncio.
+  video.muted = true;
   let audioGraph: { context: AudioContext; gain: GainNode } | null = null;
+  let audioSource: MediaStreamAudioSourceNode | null = null;
+  let audioTrack: MediaStreamTrack | null = null;
 
   const applyVolume = () => {
-    const gain = volume / 100;
     volumeInput.value = String(volume);
-    volumeValue.textContent = `${Math.round(volume)}%`;
-    if (audioGraph) {
-      video.volume = 1;
-      audioGraph.gain.gain.value = gain;
-    } else {
-      video.volume = Math.min(1, gain);
+    volumeValue.textContent = `${volume}%`;
+    if (audioGraph) audioGraph.gain.gain.value = volume / 100;
+  };
+
+  const syncAudioSource = () => {
+    if (!audioGraph) return;
+    const stream = video.srcObject instanceof MediaStream ? video.srcObject : null;
+    const track = stream?.getAudioTracks()[0] ?? null;
+    if (track === audioTrack) return;
+    audioSource?.disconnect();
+    audioSource = null;
+    audioTrack = track;
+    if (stream && track) {
+      audioSource = audioGraph.context.createMediaStreamSource(stream);
+      audioSource.connect(audioGraph.gain);
     }
   };
 
-  const enableAudio = async () => {
-    video.muted = false;
-    video.volume = 1;
+  const syncUnmute = () => {
+    const blocked = audioGraph?.context.state !== "running";
+    if (unmute.hidden === !blocked) return;
+    unmute.hidden = !blocked;
+    showControls(blocked);
+  };
+
+  const enableAudio = () => {
     if (!audioGraph) {
       const context = new AudioContext();
-      const source = context.createMediaElementSource(video);
       const gain = context.createGain();
-      source.connect(gain);
       gain.connect(context.destination);
+      context.addEventListener("statechange", syncUnmute);
       audioGraph = { context, gain };
     }
-    audioGraph.gain.gain.value = volume / 100;
-    if (audioGraph.context.state === "suspended") await audioGraph.context.resume();
-    try {
-      await video.play();
-      unmute.hidden = true;
-    } catch {
-      unmute.hidden = false;
-      showControls(true);
+    applyVolume();
+    syncAudioSource();
+    void video.play().catch(() => undefined);
+    // Sem gesto do usuário o resume() fica pendente; "Ativar áudio" ou qualquer
+    // clique na página libera, e o statechange esconde o botão.
+    if (audioGraph.context.state !== "running") {
+      void audioGraph.context.resume().catch(() => undefined);
     }
+    syncUnmute();
   };
 
   applyVolume();
@@ -191,7 +212,7 @@ async function enterRoom(room: string): Promise<void> {
 
   watch.addEventListener("mousemove", () => showControls());
   watch.addEventListener("click", () => {
-    void enableAudio();
+    enableAudio();
     showControls();
   });
   document.addEventListener("keydown", (event) => {
@@ -201,7 +222,7 @@ async function enterRoom(room: string): Promise<void> {
   });
   unmute.addEventListener("click", (event) => {
     event.stopPropagation();
-    void enableAudio();
+    enableAudio();
   });
   volumeInput.addEventListener("pointerdown", (event) => event.stopPropagation());
   volumeInput.addEventListener("click", (event) => event.stopPropagation());
@@ -213,7 +234,7 @@ async function enterRoom(room: string): Promise<void> {
       // private mode
     }
     applyVolume();
-    void enableAudio();
+    enableAudio();
   });
   fullscreen.addEventListener("click", (event) => {
     event.stopPropagation();
@@ -236,7 +257,7 @@ async function enterRoom(room: string): Promise<void> {
     onStream: (stream) => {
       video.srcObject = stream;
       empty?.remove();
-      void enableAudio();
+      enableAudio();
     },
     onError: (message) => {
       if (empty) {

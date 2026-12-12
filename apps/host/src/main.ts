@@ -1,5 +1,10 @@
 import "./styles.css";
-import { HostSession, type HostRoomInfo } from "@streamae/shared";
+import {
+  HostSession,
+  VIDEO_MAX_BITRATE,
+  type HostRoomInfo,
+  type ViewerSendStats,
+} from "@streamae/shared";
 import { SystemAudioBridge, type LoopbackMeta } from "./pcm-stream.ts";
 
 type CaptureSource = {
@@ -64,6 +69,9 @@ let audioSessions: AudioSession[] = [];
 let audioChoice: AudioChoice = { mode: "all" };
 let audioChoiceTouched = false;
 let audioListError = "";
+let sendStats: ViewerSendStats[] = [];
+
+const STATS_INTERVAL_MS = 2000;
 
 function defaultSignaling(): string {
   return localStorage.getItem("streamae.signaling") || "ws://127.0.0.1:8787/ws";
@@ -170,6 +178,7 @@ function render(): void {
             <button class="danger" id="end" type="button">Encerrar sala</button>
           </div>
         </div>
+        <div class="stats" id="stats">${statsHtml()}</div>
         <p class="error">${escapeHtml(error)}</p>
       </section>
       <section>
@@ -211,6 +220,126 @@ function render(): void {
   for (const button of document.querySelectorAll<HTMLButtonElement>("[data-source]")) {
     button.addEventListener("click", () => void shareSource(button.dataset.source!));
   }
+}
+
+function mbps(value: number | null): string {
+  if (value == null) return "—";
+  return (value / 1_000_000).toLocaleString("pt-BR", {
+    minimumFractionDigits: 1,
+    maximumFractionDigits: 1,
+  });
+}
+
+function percent(fraction: number): string {
+  return `${Math.round(fraction * 100)}%`;
+}
+
+type Verdict = { tone: "ok" | "cap" | "warn"; label: string; text: string };
+
+function verdict(item: ViewerSendStats): Verdict {
+  const cap = `${mbps(VIDEO_MAX_BITRATE)} Mb/s`;
+  if (item.limit === "cpu") {
+    return {
+      tone: "warn",
+      label: "CPU",
+      text: "O encoder deste PC não está dando conta: a imagem cai por falta de CPU, não de rede.",
+    };
+  }
+
+  // "bandwidth" no WebRTC quer dizer que o bitrate liberado ao encoder é pouco
+  // para a imagem e ele já está cortando fps/nitidez. Isso acontece tanto por
+  // rede fraca quanto pelo teto do projeto; a estimativa de banda separa os dois.
+  const degraded = item.limit === "bandwidth";
+  const usingAll =
+    item.bitrate != null && item.targetBitrate != null && item.bitrate >= item.targetBitrate * 0.8;
+  if (!degraded && !usingAll) {
+    return {
+      tone: "ok",
+      label: "OK",
+      text: "Sem limitação agora: a imagem atual não pede mais bitrate.",
+    };
+  }
+
+  const cutting = degraded ? " O encoder está cortando fps/nitidez para caber." : "";
+  const networkBelowCap =
+    item.availableBitrate != null
+      ? item.availableBitrate < VIDEO_MAX_BITRATE
+      : (item.targetBitrate ?? 0) < VIDEO_MAX_BITRATE * 0.9;
+  if (networkBelowCap) {
+    const estimate = item.availableBitrate ?? item.targetBitrate;
+    return {
+      tone: "warn",
+      label: "Rede",
+      text: `A rede até este espectador só sustenta cerca de ${mbps(estimate)} Mb/s, abaixo do teto de ${cap}.${cutting}`,
+    };
+  }
+  return {
+    tone: degraded ? "warn" : "cap",
+    label: "Teto",
+    text: degraded
+      ? `A rede aguenta mais, mas o teto de ${cap} do projeto é pouco para esta imagem.${cutting}`
+      : `Usando todo o teto de ${cap} do projeto. A rede aguenta mais.`,
+  };
+}
+
+function statsHtml(): string {
+  if (!liveName) return "";
+  const title = `<p class="section-title">Qualidade do envio</p>`;
+  if (sendStats.length === 0) {
+    return `${title}<p class="muted">${
+      viewerCount > 0 ? "Medindo…" : "Os números aparecem quando alguém entra na sala."
+    }</p>`;
+  }
+
+  const measured = sendStats.filter((item) => item.bitrate != null);
+  const total = measured.reduce((sum, item) => sum + (item.bitrate ?? 0), 0);
+  const summary = measured.length
+    ? `Upload de vídeo: ${mbps(total)} Mb/s para ${sendStats.length} espectador${sendStats.length === 1 ? "" : "es"}`
+    : "Medindo…";
+
+  const rows = sendStats
+    .map((item, index) => {
+      const result = verdict(item);
+      const network = [
+        item.rttMs == null ? "" : `${Math.round(item.rttMs)} ms`,
+        item.lossPercent == null
+          ? ""
+          : `perda ${item.lossPercent.toLocaleString("pt-BR", { maximumFractionDigits: 1 })}%`,
+        item.availableBitrate == null ? "" : `banda estimada ${mbps(item.availableBitrate)} Mb/s`,
+        item.relayed ? "via TURN" : "conexão direta",
+      ].filter(Boolean);
+      const history =
+        item.limitedByBandwidth >= 0.005 || item.limitedByCpu >= 0.005
+          ? `<p class="muted">Desde o início: faltou bitrate em ${percent(item.limitedByBandwidth)} do tempo · faltou CPU em ${percent(item.limitedByCpu)}</p>`
+          : "";
+      return `
+        <div class="stat">
+          <div class="stat-head">
+            <strong>Espectador ${index + 1}</strong>
+            <span class="badge ${result.tone}">${result.label}</span>
+          </div>
+          <p>${item.width}×${item.height} · ${Math.round(item.fps)} fps · ${mbps(item.bitrate)} de ${mbps(item.targetBitrate)} Mb/s · ${escapeHtml(item.codec || "?")}${item.encoder ? ` (${escapeHtml(item.encoder)})` : ""}</p>
+          <p class="muted">${network.join(" · ")}</p>
+          <p class="muted">${result.text}</p>
+          ${history}
+        </div>
+      `;
+    })
+    .join("");
+
+  return `${title}<p class="muted">${summary}</p>${rows}`;
+}
+
+// Atualiza só o bloco de estatísticas: render() recria a tela inteira e
+// fecharia o seletor de áudio a cada leitura.
+async function refreshStats(): Promise<void> {
+  if (!room || !liveName) {
+    sendStats = [];
+    return;
+  }
+  sendStats = await session.getStats();
+  const target = document.querySelector<HTMLElement>("#stats");
+  if (target) target.innerHTML = statsHtml();
 }
 
 const MULTI_PROCESS_EXES = new Set([
@@ -537,6 +666,8 @@ async function hangUp(): Promise<void> {
   busy = false;
   if (document.visibilityState !== "hidden") render();
 }
+
+window.setInterval(() => void refreshStats(), STATS_INTERVAL_MS);
 
 window.__streamaeHangUp = hangUp;
 window.addEventListener("pagehide", () => {
